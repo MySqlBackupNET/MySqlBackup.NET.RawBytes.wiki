@@ -24,13 +24,15 @@ The incoming raw data from MySQL will "look" something like this:
 (5)Hello(19)2026-07-01 10:00:00(5)99.95
 ```
 
-When transmitted in binary bytes, it looks something like this:
+When transmitted on the wire, the individual string "Hello" (prefixed with its 5-byte length) looks like this:
 
 ```text
-00110101 01001000 01100101 01101100 01101100 01101111 (binary)
+00000101 01001000 01100101 01101100 01101100 01101111 (binary)
 05       48       65       6C       6C       6F       (hexadecimal)
-5        H        e        l        l        o        (ascii)
+5 (len)  H        e        l        l        o        (ascii)
 ```
+
+*len = length
 
 In hexadecimal, this is what it looks like. The line breaks presented below are for illustration purposes only, not the actual line break.
 
@@ -46,7 +48,7 @@ which represents:
 5  H  e  l  l  o
 
 13 32 30 32 36 2D 30 37 2D 30 31 20 31 30 3A 30 30 3A 30 30
-19  2  0  2  6  -  0  7  -  0  1     1  0  :  0  0  :  0  0 
+19 2  0  2  6  -  0  7  -  0  1     1  0  :  0  0  :  0  0
 
 05 39 39 2E 39 35
 5  9  9  .  9  5
@@ -62,28 +64,36 @@ This article walks you through the basics: why it was built the way it was, and 
 
 ## What problem does this solve?
 
-When a classic backup library dumps a table, the journey a single cell value takes looks roughly like this:
+When a traditional backup library dumps a table, a single cell value undergoes a massive, multi-step translation process just to travel from the database to your disk:
+
+```text
+MySQL Server
+  └─ Wire Bytes
+       └─ MySql.Data Driver (allocates & decodes into a .NET Object)
+             └─ Backup Library (calls .ToString() on the object)
+                   └─ StringBuilder (allocates heap memory to append the statement)
+                        └─ File Stream (writes text to disk)
 
 ```
-MySQL server
-  → wire bytes
-    → MySql.Data driver (decodes into a .NET object)
-      → your backup library (converts the object to a string)
-        → StringBuilder (accumulates the INSERT statement)
-          → file
-```
 
-Every step in that chain allocates memory. For a table with millions of rows, those allocations add up quickly, and the garbage collector has to clean them all up.
+Every single step in that chain forces heap allocations. When you multiply this by millions of rows and dozens of columns, your application experiences massive **Garbage Collection (GC) pressure**. The CPU spends valuable cycles allocating temporary objects, only to immediately spend more cycles cleaning them up.
 
-MySqlBackup.NET.RawBytes shortens that journey considerably:
+**MySqlBackup.NET.RawBytes** completely short-circuits this pipeline:
+
+```text
+MySQL Server
+  └── Wire Bytes (read directly into a pooled byte array)
+        └── File Stream (piped straight to disk with raw byte transformation)
 
 ```
-MySQL server
-  → wire bytes (read into a pooled buffer)
-    → file  (written directly, with minimal transformation)
-```
 
-For numeric columns the server already sends ASCII digits on the wire — they are piped straight through without any conversion at all. For text columns, escaping is done byte-by-byte on the raw data. Binary columns are hex-encoded in place. Nothing is ever converted to a .NET `string` unless it has to be.
+By operating purely at the byte level, the library eliminates the middleman:
+
+* **Numeric Fields:** The MySQL server already transmits numbers as ASCII digits over the wire. We pipe these bytes directly to the file without parsing them into .NET integers or decimals.
+* **Text Fields:** String escaping is performed byte-by-byte directly inside the raw incoming buffer.
+* **Binary Fields:** `BLOB` and binary data are hex-encoded in place.
+
+By utilizing pooled buffers and bypassing the .NET object lifecycle entirely, nothing is ever allocated as a managed `.NET String` or object unless absolutely necessary. The result is a dramatic drop in memory consumption and a massive increase in backup throughput.
 
 ---
 
