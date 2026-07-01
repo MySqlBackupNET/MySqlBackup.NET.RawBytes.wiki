@@ -1,0 +1,298 @@
+# MySqlBackup.NET.RawBytes - Backing Up and Restoring MySQL Databases in C# Without Any Driver
+
+If you have ever needed to back up a MySQL database from a C# application, you have probably reached for `MySql.Data` (Connector/NET) and a library like MySqlBackup.NET on top of it. That works well, but it comes with baggage: a NuGet dependency on the MySQL driver, all of its version constraints, and a backup process that materialises every value from the database into .NET objects before writing it back out as text.
+
+**MySqlBackup.NET.RawBytes** takes a different approach. It speaks the MySQL wire protocol directly — no driver, no `MySqlConnection`, no `DataReader`. It reads bytes off the TCP socket and writes them straight into your output file. The result is a library with zero external dependencies that works on both .NET Framework 4.8 and modern .NET.
+
+This article walks you through the basics: what the library does, why it is built the way it is, and how to use it in your own projects.
+
+---
+
+## What problem does this solve?
+
+When a classic backup library dumps a table, the journey a single cell value takes looks roughly like this:
+
+```
+MySQL server
+  → wire bytes
+    → MySql.Data driver (decodes into a .NET object)
+      → your backup library (converts the object to a string)
+        → StringBuilder (accumulates the INSERT statement)
+          → file
+```
+
+Every step in that chain allocates memory. For a table with millions of rows, those allocations add up quickly, and the garbage collector has to clean them all up.
+
+MySqlBackup.NET.RawBytes shortens that journey considerably:
+
+```
+MySQL server
+  → wire bytes (read into a pooled buffer)
+    → file  (written directly, with minimal transformation)
+```
+
+For numeric columns the server already sends ASCII digits on the wire — they are piped straight through without any conversion at all. For text columns, escaping is done byte-by-byte on the raw data. Binary columns are hex-encoded in place. Nothing is ever converted to a .NET `string` unless it has to be.
+
+---
+
+## Prerequisites
+
+- .NET Framework 4.8 or .NET 8+
+- A running MySQL 5.7 / 8.x or MariaDB server
+- No other NuGet packages
+
+The entire MySQL client lives in a handful of `.cs` files under `Wire/`. You reference the project directly or build it into a DLL — there is nothing to install from a package manager yet.
+
+---
+
+## Backing up a database
+
+The main class for dumping is `StreamingDumpEngine`. You create a connection with `MySqlConn`, open it, hand both the connection and its raw TCP stream to the engine, and call `DumpDatabase`.
+
+```csharp
+using MySqlBackup.NET.RawBytes.Wire;
+using MySqlBackup.NET.RawBytes.Dump;
+
+// 1. Open a connection
+using (var conn = new MySqlConn())
+{
+    conn.Open("127.0.0.1", 3306, "root", "your_password", "my_database");
+
+    // 2. Create the dump engine
+    var engine = new StreamingDumpEngine(conn, conn.RawStream);
+
+    // 3. Write the dump to a file
+    using (var file = File.Create("my_database.sql"))
+    {
+        engine.DumpDatabase("my_database", file);
+    }
+}
+
+Console.WriteLine("Backup complete.");
+```
+
+That is the whole thing. The output file is a standard SQL dump — it restores cleanly with the `mysql` command-line tool and is compatible with dumps produced by `mysqldump` or the classic MySqlBackup.NET.
+
+---
+
+## Restoring a database
+
+Restoring uses `StreamingRestoreEngine`. It reads the `.sql` file as a stream, parses it into individual SQL statements (handling quoted strings, comments, and `/*!...*/` conditional blocks correctly), and executes each one over the same raw wire connection.
+
+```csharp
+using MySqlBackup.NET.RawBytes.Wire;
+using MySqlBackup.NET.RawBytes.Dump;
+
+using (var conn = new MySqlConn())
+{
+    conn.Open("127.0.0.1", 3306, "root", "your_password", "my_database");
+
+    var restore = new StreamingRestoreEngine(conn, conn.RawStream);
+
+    // Optional: log errors instead of throwing
+    restore.OnStatementError = (errorCode, message) =>
+    {
+        Console.Error.WriteLine($"Error {errorCode}: {message}");
+        return true; // true = continue, false = abort
+    };
+
+    using (var file = File.OpenRead("my_database.sql"))
+    {
+        restore.RestoreDatabase(file);
+    }
+}
+
+Console.WriteLine("Restore complete.");
+```
+
+The restore engine never loads the whole file into memory. It reads in fixed-size chunks (64 KB by default) and streams statements to the server one at a time.
+
+---
+
+## Commonly used options
+
+Both engines expose options as plain public fields — no builder pattern, no XML config. Set them before calling `DumpDatabase`.
+
+```csharp
+var engine = new StreamingDumpEngine(conn, conn.RawStream);
+
+// Include DROP TABLE before each CREATE TABLE (default: true)
+engine.DropTable = true;
+
+// Include CREATE TABLE statements (default: true)
+engine.CreateTable = true;
+
+// Include row data as INSERT statements (default: true)
+engine.DumpRows = true;
+
+// Format: false = all rows on one line (compact), true = one row per line (readable)
+engine.InsertLineBreakBetweenInserts = false;
+
+// Split large tables into multiple INSERT batches (default: 512 KB)
+engine.MaxInsertBytes = 512 * 1024;
+
+// Add -- comment blocks with table names (default: false)
+engine.WriteComments = false;
+
+// Strip AUTO_INCREMENT=N from CREATE TABLE (useful for clean restores)
+engine.RemoveAutoIncrement = false;
+
+// Strip DEFAULT CHARSET / COLLATE from CREATE TABLE
+engine.RemoveTableCharset = false;
+```
+
+### Structure only (no data)
+
+```csharp
+engine.DumpRows = false;
+```
+
+### Data only (no CREATE TABLE)
+
+```csharp
+engine.DropTable   = false;
+engine.CreateTable = false;
+```
+
+### Track progress
+
+```csharp
+engine.OnTableComplete = (tableName, rowCount) =>
+{
+    Console.WriteLine($"  {tableName}: {rowCount} rows");
+};
+```
+
+---
+
+## A complete example: backup, then restore to a new database
+
+The following is a self-contained example that dumps one database and restores it into another, using only the library — no `mysql.exe` required.
+
+```csharp
+using System;
+using System.Collections.Generic;
+using System.IO;
+using MySqlBackup.NET.RawBytes.Wire;
+using MySqlBackup.NET.RawBytes.Dump;
+
+class BackupRestoreExample
+{
+    const string Host      = "127.0.0.1";
+    const int    Port      = 3306;
+    const string User      = "root";
+    const string Password  = "your_password";
+    const string SourceDb  = "my_database";
+    const string TargetDb  = "my_database_copy";
+    const string DumpFile  = "backup.sql";
+
+    static void Main()
+    {
+        // --- Step 1: Dump the source database ---
+        Console.WriteLine($"Dumping {SourceDb} ...");
+
+        using (var conn = new MySqlConn())
+        {
+            conn.Open(Host, Port, User, Password, SourceDb);
+
+            var engine = new StreamingDumpEngine(conn, conn.RawStream);
+            engine.OnTableComplete = (table, rows) =>
+                Console.WriteLine($"  {table}: {rows} rows");
+
+            using (var fs = File.Create(DumpFile))
+                engine.DumpDatabase(SourceDb, fs);
+        }
+
+        Console.WriteLine($"Dump written to {DumpFile}");
+
+        // --- Step 2: Create the target database ---
+        Console.WriteLine($"Creating {TargetDb} ...");
+
+        using (var conn = new MySqlConn())
+        {
+            conn.Open(Host, Port, User, Password, SourceDb);
+            conn.Query($"DROP DATABASE IF EXISTS `{TargetDb}`");
+            conn.Query($"CREATE DATABASE `{TargetDb}` CHARACTER SET utf8mb4");
+        }
+
+        // --- Step 3: Restore into the target database ---
+        Console.WriteLine($"Restoring into {TargetDb} ...");
+
+        int statements = 0;
+        var errors = new List<string>();
+
+        using (var conn = new MySqlConn())
+        {
+            conn.Open(Host, Port, User, Password, TargetDb);
+
+            var restore = new StreamingRestoreEngine(conn, conn.RawStream);
+            restore.OnStatementExecuted = _ => statements++;
+            restore.OnStatementError = (code, msg) =>
+            {
+                errors.Add($"{code}: {msg}");
+                return true; // continue on error
+            };
+
+            using (var fs = File.OpenRead(DumpFile))
+                restore.RestoreDatabase(fs);
+        }
+
+        Console.WriteLine($"Done. {statements} statements executed, {errors.Count} error(s).");
+        foreach (var e in errors)
+            Console.WriteLine($"  ERROR {e}");
+    }
+}
+```
+
+---
+
+## How TIMESTAMP columns are handled correctly
+
+One subtle problem with database backups is time zones. MySQL `TIMESTAMP` columns store values as UTC internally but display them in the session's current time zone. If you dump on a server set to UTC+8 and restore on a server set to UTC+0, every timestamp shifts by eight hours.
+
+MySqlBackup.NET.RawBytes handles this automatically. Before reading any rows, the engine runs `SET TIME_ZONE='+00:00'` on the connection so that all timestamps are read as UTC. The dump file also includes `SET TIME_ZONE='+00:00'` in its header block, which tells the importing server to interpret the values as UTC during restore. The original session time zone is restored on the connection afterward.
+
+You do not need to do anything to get this behaviour — it is on by default.
+
+---
+
+## What the output looks like
+
+A typical dump file looks like this (with the default options):
+
+```sql
+/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+/*!40101 SET NAMES utf8mb4 */;
+/*!40103 SET TIME_ZONE='+00:00' */;
+/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
+...
+
+DROP TABLE IF EXISTS `products`;
+CREATE TABLE IF NOT EXISTS `products` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `name` varchar(100) NOT NULL,
+  `price` decimal(10,2) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB AUTO_INCREMENT=1000 DEFAULT CHARSET=utf8mb4;
+INSERT INTO `products` (`id`, `name`, `price`) VALUES (1,'Simple Widget',9.99), (2,'O''Brien''s Special',19.95), (3,'Gadget',42.50);
+
+...
+
+/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;
+/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
+...
+```
+
+Single quotes inside values are doubled (`'` → `''`), backslashes are escaped, and binary data is written as hex literals (`0xDEADBEEF`). The format is identical to what `mysqldump` produces, so existing tooling that processes dump files works without modification.
+
+---
+
+## Summary
+
+| Task | Class | Key method |
+|---|---|---|
+| Back up a database | `StreamingDumpEngine` | `DumpDatabase(dbName, stream)` |
+| Restore a database | `StreamingRestoreEngine` | `RestoreDatabase(stream)` |
+| Open a connection | `MySqlConn` | `conn.Open(host, port, user, pass, db)` |
+
+The library requires no NuGet packages, targets .NET Framework 4.8 and .NET 8+, and produces output that is fully compatible with the MySQL ecosystem. For most use cases the three lines — open, configure, dump — are all you need.
