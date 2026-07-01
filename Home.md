@@ -1,10 +1,62 @@
 # MySqlBackup.NET.RawBytes - Backing Up and Restoring MySQL Databases in C# Without Any Driver
 
-If you have ever needed to back up a MySQL database from a C# application, you have probably reached for `MySql.Data` (Connector/NET) and a library like MySqlBackup.NET on top of it. That works well, but it comes with baggage: a NuGet dependency on the MySQL driver, all of its version constraints, and a backup process that materialises every value from the database into .NET objects before writing it back out as text.
+In the C# world, MySqlBackup.NET has been around for quite some time (since 2013) to provide the solution of backup and restore of MySQL database. It does so by using one of these connectors:
 
-**MySqlBackup.NET.RawBytes** takes a different approach. It speaks the MySQL wire protocol directly — no driver, no `MySqlConnection`, no `DataReader`. It reads bytes off the TCP socket and writes them straight into your output file. The result is a library with zero external dependencies that works on both .NET Framework 4.8 and modern .NET.
+- MySql.Data - by Oracle
+- MySqlConnector (MIT)
+- Devart Express for MySQL
 
-This article walks you through the basics: what the library does, why it is built the way it is, and how to use it in your own projects.
+All of these methods come with baggage. It converts raw well formatted values (in string) into .NET objects. Then MySqlBackup.NET re-interpret the converted .NET objects back into the original well formatted values (in string) and export that as the dump content.
+
+From the perspective of the backup process, the process of "formatted value string" to ".NET objects" an back to "formatte value string" is unnecessary. It consumes CPU and RAM resources, consuming a lot of time.
+
+Let's take a simple example. Imagine a row with 3 columns:
+
+| Column   | Data Type | Value               | Text Length |
+|----------|-----------|---------------------|-------------|
+| Column 1 | varchar   | Hello               | 5           |
+| Column 2 | datetime  | 2026-07-01 10:00:00 | 19          |
+| Column 3 | decimal   | 99.95               | 5           |
+
+The incoming raw data from MySQL will "look" something like this:
+
+```text
+(5)Hello(19)2026-07-01 10:00:00(5)99.95
+```
+
+When transmitted in binary bytes, it looks something like this:
+
+```text
+00110101 01001000 01100101 01101100 01101100 01101111 (binary)
+05       48       65       6C       6C       6F       (hexadecimal)
+5        H        e        l        l        o        (ascii)
+```
+
+In hexadecimal, this is what it looks like. The line breaks presented below are for illustration purposes only, not the actual line break.
+
+```text
+05 48 65 6C 6C 6F 
+13 32 30 32 36 2D 30 37 2D 30 31 20 31 30 3A 30 30 3A 30 30
+05 39 39 2E 39 35
+
+```
+which represents:
+```text
+05 48 65 6C 6C 6F
+5  H  e  l  l  o
+
+13 32 30 32 36 2D 30 37 2D 30 31 20 31 30 3A 30 30 3A 30 30
+19  2  0  2  6  -  0  7  -  0  1     1  0  :  0  0  :  0  0 
+
+05 39 39 2E 39 35
+5  9  9  .  9  5
+```
+
+See? The original bytes are already perfectly formatted.
+
+So, **MySqlBackup.NET.RawBytes** takes the direct approach. It speaks the MySQL wire protocol directly — no driver, no `MySqlConnection`, no `DataReader`. It reads bytes off the TCP socket and writes them straight into your output file. The result is a library with zero external dependencies that works on both .NET Framework 4.8 and modern .NET.
+
+This article walks you through the basics: why it was built the way it was, and how to use it in your own projects.
 
 ---
 
